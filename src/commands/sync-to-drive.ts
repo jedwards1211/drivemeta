@@ -20,7 +20,7 @@ export function builder(yargs: Argv) {
       alias: 'v',
       type: 'boolean',
       default: false,
-      describe: 'log every exiftool / xattr / Drive API call',
+      describe: 'log every exiftool / file ID lookup / Drive API call',
     })
     .option('dry-run', {
       alias: 'n',

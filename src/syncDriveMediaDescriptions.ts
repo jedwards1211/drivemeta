@@ -15,8 +15,9 @@
  * ends up in git.
  *
  * Requires `exiftool` on the PATH. The Drive file ID for each local file is
- * read from the `com.google.drivefs.item-id#S` extended attribute that
- * Google Drive for desktop sets on every synced file.
+ * read from metadata that Google Drive for desktop sets on every synced file:
+ * the `com.google.drivefs.item-id#S` extended attribute on macOS, or the
+ * `user.drive.id` NTFS alternate data stream on Windows.
  */
 
 import { execFile } from 'node:child_process'
@@ -160,7 +161,7 @@ interface Counts {
 export interface SyncDriveMediaDescriptionsOptions {
   /** directory inside the local Google Drive for desktop folder */
   dir: string
-  /** log every exiftool / xattr / Drive API call */
+  /** log every exiftool / file ID lookup / Drive API call */
   verbose?: boolean
   /** don't actually update Drive */
   dryRun?: boolean
@@ -291,9 +292,7 @@ async function getAuth(): Promise<OAuth2Client> {
       console.log(
         `Opening browser to authorize Google Drive access:\n${authUrl}`
       )
-      execFile('open', [authUrl], (err) => {
-        if (err) console.log('(Open the URL above manually.)')
-      })
+      openBrowser(authUrl)
     })
   } finally {
     server.close()
@@ -304,6 +303,20 @@ async function getAuth(): Promise<OAuth2Client> {
   await saveToken(tokens)
   client.on('tokens', (t: Credentials) => void saveToken({ ...tokens, ...t }))
   return client
+}
+
+/** Opens `url` in the default browser, if possible. */
+function openBrowser(url: string): void {
+  // On Windows, not `cmd /c start`, which would treat the &s in the URL as
+  // command separators.
+  const [command, args]: [string, string[]] =
+    process.platform === 'darwin' ? ['open', [url]]
+    : process.platform === 'win32' ?
+      ['rundll32', ['url.dll,FileProtocolHandler', url]]
+    : ['xdg-open', [url]]
+  execFile(command, args, (err) => {
+    if (err) console.log('(Open the URL above manually.)')
+  })
 }
 
 async function saveToken(token: Credentials): Promise<void> {
@@ -344,16 +357,51 @@ async function getDriveFileId(
   file: string,
   logger: FileLogger
 ): Promise<string> {
-  const args = ['-p', 'com.google.drivefs.item-id#S', file]
-  logger.verbose(`xattr ${args.map(shellQuote).join(' ')}`)
-  try {
-    const { stdout } = await execFileAsync('xattr', args)
-    return stdout.trim()
-  } catch {
+  if (process.platform !== 'darwin' && process.platform !== 'win32') {
     throw new Error(
-      `no Google Drive file ID found in extended attributes (is this file inside the Google Drive for desktop folder?)`
+      `getting Google Drive file IDs is only supported on macOS and Windows (Google Drive for desktop isn't available for ${process.platform})`
     )
   }
+  let id: string | undefined
+  try {
+    id =
+      process.platform === 'win32' ?
+        await getDriveFileIdWindows(file, logger)
+      : await getDriveFileIdMacOS(file, logger)
+  } catch {
+    // handled below
+  }
+  if (!id) {
+    throw new Error(
+      `no Google Drive file ID found (is this file inside the Google Drive for desktop folder?)`
+    )
+  }
+  return id
+}
+
+/** Reads the `com.google.drivefs.item-id#S` extended attribute. */
+async function getDriveFileIdMacOS(
+  file: string,
+  logger: FileLogger
+): Promise<string> {
+  const args = ['-p', 'com.google.drivefs.item-id#S', file]
+  logger.verbose(`xattr ${args.map(shellQuote).join(' ')}`)
+  const { stdout } = await execFileAsync('xattr', args)
+  return stdout.trim()
+}
+
+/**
+ * Reads the `user.drive.id` NTFS alternate data stream. Node passes the path
+ * straight to CreateFileW, which supports the `file:stream` syntax.
+ */
+async function getDriveFileIdWindows(
+  file: string,
+  logger: FileLogger
+): Promise<string> {
+  const stream = `${file}:user.drive.id`
+  logger.verbose(`read ${stream}`)
+  const content = await fs.readFile(stream, 'utf8')
+  return content.replace(/^\uFEFF/, '').trim()
 }
 
 async function* chunks<T>(
