@@ -9,6 +9,7 @@
   "bugs": {
     "url": "https://github.com/jedwards1211/drivemeta/issues"
   },
+  "bin": "./dist/cli.js",
   "type": "module",
   "author": "Andy Edwards",
   "license": "MIT",
