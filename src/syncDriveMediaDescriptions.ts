@@ -27,8 +27,8 @@ import path from 'node:path'
 import os from 'node:os'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { google, type drive_v3 } from 'googleapis'
-import type { Credentials, OAuth2Client } from 'google-auth-library'
+import { drive as googleDrive, type drive_v3 } from '@googleapis/drive'
+import { Credentials, OAuth2Client } from 'google-auth-library'
 import { createLimiter } from './limit.ts'
 import { googleApiError, httpErrorInfo, withRetry } from './retry.ts'
 
@@ -243,7 +243,7 @@ async function getAuth(): Promise<OAuth2Client> {
     const token: Credentials = JSON.parse(await fs.readFile(tokenPath, 'utf8'))
     const granted = (token.scope ?? '').split(/\s+/)
     if (SCOPES.every((s) => granted.includes(s))) {
-      const client = new google.auth.OAuth2(client_id, client_secret)
+      const client = new OAuth2Client(client_id, client_secret)
       client.setCredentials(token)
       client.on(
         'tokens',
@@ -264,7 +264,7 @@ async function getAuth(): Promise<OAuth2Client> {
     )
   )
   const redirectUri = `http://127.0.0.1:${port}`
-  const client = new google.auth.OAuth2(client_id, client_secret, redirectUri)
+  const client = new OAuth2Client(client_id, client_secret, redirectUri)
   const authUrl = client.generateAuthUrl({
     access_type: 'offline',
     prompt: 'consent',
@@ -596,7 +596,7 @@ export async function syncDriveMediaDescriptions({
 
   const auth = await getAuth()
   // http2 multiplexes the concurrent requests over a single connection
-  const drive = google.drive({ version: 'v3', auth, http2: true })
+  const drive = googleDrive({ version: 'v3', auth, http2: true })
 
   const counts: Counts = {
     updated: 0,

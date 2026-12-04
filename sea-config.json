@@ -1,0 +1,7 @@
+{
+  "main": "dist/bundle/cli.js",
+  "mainFormat": "module",
+  "output": "dist/drivemeta",
+  "disableExperimentalSEAWarning": true,
+  "useCodeCache": true
+}
