@@ -28,6 +28,8 @@ import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { google, type drive_v3 } from 'googleapis'
 import type { Credentials, OAuth2Client } from 'google-auth-library'
+import { createLimiter } from './limit.ts'
+import { googleApiError, httpErrorInfo, withRetry } from './retry.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -155,12 +157,6 @@ interface Counts {
   errors: number
 }
 
-/** Error shape thrown by gaxios (used by googleapis) for HTTP errors. */
-interface GaxiosLikeError {
-  message: string
-  response?: { data?: { error?: { message?: string } } }
-}
-
 export interface SyncDriveMediaDescriptionsOptions {
   /** directory inside the local Google Drive for desktop folder */
   dir: string
@@ -209,8 +205,10 @@ function fileLogger(file: string): FileLogger {
 
 export function errorMessage(err: unknown): string {
   if (err instanceof Error) {
-    const gaxios = err as GaxiosLikeError
-    return gaxios.response?.data?.error?.message ?? err.message
+    const { status, data } = httpErrorInfo(err)
+    const message = googleApiError(data)?.message
+    if (message) return status ? `HTTP ${status}: ${message}` : message
+    return err.message
   }
   return String(err)
 }
@@ -358,10 +356,30 @@ async function getDriveFileId(
   }
 }
 
-async function getEmbeddedDescription(
-  file: string,
-  logger: FileLogger
-): Promise<EmbeddedDescription | undefined> {
+async function* chunks<T>(
+  items: AsyncIterable<T>,
+  size: number
+): AsyncGenerator<T[]> {
+  let chunk: T[] = []
+  for await (const item of items) {
+    chunk.push(item)
+    if (chunk.length >= size) {
+      yield chunk
+      chunk = []
+    }
+  }
+  if (chunk.length) yield chunk
+}
+
+/**
+ * Reads the embedded descriptions of `files` with a single exiftool run.
+ *
+ * @returns for each file, its description, `undefined` if it has none, or the
+ * Error exiftool reported for it.
+ */
+async function getEmbeddedDescriptions(
+  files: readonly string[]
+): Promise<Map<string, EmbeddedDescription | undefined | Error>> {
   const args = [
     '-j',
     // don't scan to end of file for trailers (fewer reads of online-only
@@ -372,19 +390,51 @@ async function getEmbeddedDescription(
     '-charset',
     'UTF8',
     ...DESCRIPTION_TAGS.map((t) => `-${t}`),
-    file,
+    // end of options, so file names starting with - aren't parsed as options
+    '--',
+    ...files,
   ]
-  logger.verbose(`exiftool ${args.map(shellQuote).join(' ')}`)
+  log(`exiftool ${args.map(shellQuote).join(' ')}`)
   let stdout: string
+  let stderr = ''
   try {
     ;({ stdout } = await execFileAsync('exiftool', args, {
-      maxBuffer: 16 * 1024 * 1024,
+      maxBuffer: 64 * 1024 * 1024,
     }))
   } catch (err) {
-    const stderr = (err as { stderr?: string }).stderr?.trim()
-    throw new Error(`exiftool failed: ${stderr || errorMessage(err)}`)
+    // exiftool exits nonzero if any file fails, but still outputs JSON for
+    // the files it could read
+    const e = err as { stdout?: string; stderr?: string }
+    stderr = e.stderr?.trim() ?? ''
+    if (!e.stdout?.trim()) {
+      throw new Error(`exiftool failed: ${stderr || errorMessage(err)}`)
+    }
+    stdout = e.stdout
   }
-  const [result] = JSON.parse(stdout) as ExiftoolResult[]
+  const results = new Map(
+    (JSON.parse(stdout) as ExiftoolResult[]).map((r) => [r.SourceFile, r])
+  )
+  const stderrLines = stderr.split(/\r?\n/)
+  return new Map(
+    files.map((file): [string, EmbeddedDescription | undefined | Error] => {
+      const result = results.get(file)
+      if (!result) {
+        const line = stderrLines.find((l) => l.includes(file))
+        return [
+          file,
+          new Error(`exiftool failed: ${line ?? (stderr || 'no output')}`),
+        ]
+      }
+      const error = Object.entries(result).find(([k]) => /(^|:)Error$/.test(k))
+      if (error) return [file, new Error(`exiftool: ${String(error[1])}`)]
+      return [file, findDescription(result)]
+    })
+  )
+}
+
+function findDescription(
+  result: ExiftoolResult
+): EmbeddedDescription | undefined {
   // With -G1, keys are like "XMP-dc:Description", "IPTC:Caption-Abstract",
   // "IFD0:ImageDescription", "ExifIFD:UserComment". Match on tag name and
   // group so EXIF tags in any IFD are found.
@@ -414,22 +464,35 @@ function shellQuote(s: string): string {
 // Main
 // ---------------------------------------------------------------------------
 
+/** Max files per exiftool run. */
+const EXIFTOOL_BATCH_SIZE = parseInt(process.env.EXIFTOOL_BATCH_SIZE || '100')
+
+/** Max files whose Drive requests are in flight at once. */
+const GOOGLE_DRIVE_CONCURRENCY = parseInt(
+  process.env.GOOGLE_DRIVE_CONCURRENCY || '8'
+)
+
+interface SyncFlags {
+  force: boolean
+  dryRun: boolean
+}
+
 async function syncFile(
   drive: drive_v3.Drive,
   file: string,
+  description: EmbeddedDescription,
   logger: FileLogger,
   counts: Counts,
-  { force, dryRun }: { force: boolean; dryRun: boolean }
+  { force, dryRun }: SyncFlags
 ): Promise<void> {
-  const desc = await getEmbeddedDescription(file, logger)
-  if (!desc) {
-    logger.verbose('no embedded description; skipping')
-    counts.noDescription++
-    return
-  }
-  logger.verbose(`found ${desc.tag}: ${JSON.stringify(desc.value)}`)
-
   const fileId = await getDriveFileId(file, logger)
+
+  const onRetry = (err: unknown, attempt: number, delayMs: number) =>
+    logger.verbose(
+      `attempt ${attempt} failed (${errorMessage(err)}); retrying in ${(
+        delayMs / 1000
+      ).toFixed(1)}s`
+    )
 
   if (!force) {
     const getParams: drive_v3.Params$Resource$Files$Get = {
@@ -438,8 +501,10 @@ async function syncFile(
       supportsAllDrives: true,
     }
     logger.verbose(`drive.files.get ${JSON.stringify(getParams)}`)
-    const { data } = await drive.files.get(getParams)
-    if ((data.description ?? '') === desc.value) {
+    const { data } = await withRetry(() => drive.files.get(getParams), {
+      onRetry,
+    })
+    if ((data.description ?? '') === description.value) {
       logger.verbose('Drive description already up to date')
       counts.unchanged++
       return
@@ -450,16 +515,17 @@ async function syncFile(
     fileId,
     fields: 'id,description',
     supportsAllDrives: true,
-    requestBody: { description: desc.value },
+    requestBody: { description: description.value },
   }
   if (dryRun) {
-    logger.info(`[dry run] would update: ${JSON.stringify(desc.value)}`)
+    logger.info(`[dry run] would update: ${JSON.stringify(description.value)}`)
     logger.verbose(
       `[dry run] drive.files.update ${JSON.stringify(updateParams)}`
     )
   } else {
     logger.verbose(`drive.files.update ${JSON.stringify(updateParams)}`)
-    await drive.files.update(updateParams)
+    // setting the description is idempotent, so it's safe to retry
+    await withRetry(() => drive.files.update(updateParams), { onRetry })
     logger.info('updated')
   }
   counts.updated++
@@ -481,7 +547,8 @@ export async function syncDriveMediaDescriptions({
   }
 
   const auth = await getAuth()
-  const drive = google.drive({ version: 'v3', auth })
+  // http2 multiplexes the concurrent requests over a single connection
+  const drive = google.drive({ version: 'v3', auth, http2: true })
 
   const counts: Counts = {
     updated: 0,
@@ -489,16 +556,50 @@ export async function syncDriveMediaDescriptions({
     noDescription: 0,
     errors: 0,
   }
-
-  for await (const file of walk(root)) {
-    const logger = fileLogger(path.relative(root, file))
-    try {
-      await syncFile(drive, file, logger, counts, { force, dryRun })
-    } catch (err) {
-      counts.errors++
-      logger.error(`error: ${errorMessage(err)}`)
-    }
+  const fail = (logger: FileLogger, err: unknown) => {
+    counts.errors++
+    logger.error(`error: ${errorMessage(err)}`)
   }
+
+  const limit = createLimiter(GOOGLE_DRIVE_CONCURRENCY)
+  const tasks: Promise<void>[] = []
+
+  for await (const files of chunks(walk(root), EXIFTOOL_BATCH_SIZE)) {
+    const loggers = files.map((file) => fileLogger(path.relative(root, file)))
+    let descriptions: Map<string, EmbeddedDescription | undefined | Error>
+    try {
+      descriptions = await getEmbeddedDescriptions(files)
+    } catch (err) {
+      for (const logger of loggers) fail(logger, err)
+      continue
+    }
+    files.forEach((file, i) => {
+      const logger = loggers[i]
+      const description = descriptions.get(file)
+      if (description instanceof Error) {
+        fail(logger, description)
+      } else if (!description) {
+        logger.verbose('no embedded description; skipping')
+        counts.noDescription++
+      } else {
+        logger.verbose(
+          `found ${description.tag}: ${JSON.stringify(description.value)}`
+        )
+        tasks.push(
+          limit(() =>
+            syncFile(drive, file, description, logger, counts, {
+              force,
+              dryRun,
+            })
+          ).catch((err: unknown) => fail(logger, err))
+        )
+      }
+    })
+    // Backpressure: run exiftool on the next chunk while Drive requests for
+    // this one are in flight, but don't get further ahead than that.
+    await limit.waitForPendingAtMost(EXIFTOOL_BATCH_SIZE)
+  }
+  await Promise.all(tasks)
 
   console.log(
     `${dryRun ? 'would update' : 'updated'}: ${counts.updated}, ` +
