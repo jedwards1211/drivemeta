@@ -1,5 +1,9 @@
 {
   "extends": "@jcoreio/toolchain-typescript/tsconfig.json",
   "include": ["./src", "./test", "./*.ts"],
-  "exclude": ["node_modules"]
+  "exclude": ["node_modules"],
+  "compilerOptions": {
+    "allowImportingTsExtensions": true,
+    "module": "nodenext"
+  }
 }

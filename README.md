@@ -1,6 +1,6 @@
 # drivemeta
 
-CLI for syncing metadata to Google Ddrive
+CLI for syncing metadata to Google Drive
 
 [![CircleCI](https://circleci.com/gh/jedwards1211/drivemeta.svg?style=svg)](https://circleci.com/gh/jedwards1211/drivemeta)
 [![Coverage Status](https://codecov.io/gh/jedwards1211/drivemeta/branch/master/graph/badge.svg)](https://codecov.io/gh/jedwards1211/drivemeta)
